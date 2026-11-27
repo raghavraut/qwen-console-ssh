@@ -1,81 +1,96 @@
 # Architecture — Qwen cloud console
 
-This explains what `qwen-console-ssh` does inside the Qwen cloud console and why it is built this
-way. For the shortest set of commands, see [AGENTS.md](../AGENTS.md); for installation, see
-[SETUP.md](SETUP.md).
+What `qwen-console-ssh` does inside this console and why. Commands: [AGENTS.md](../AGENTS.md).
+Installation: [SETUP.md](SETUP.md).
 
-## The Qwen cloud console constraint
-
-The Qwen cloud console has:
+## The console constraint
 
 - **No inbound network** and no public IP.
-- **No `/dev/net/tun` and no `CAP_NET_ADMIN`**, so a normal WireGuard interface cannot be created.
-- **No init system** (no systemd, no boot hooks), and a PID 1 that does not reap child processes.
-- A filesystem where only `/home/user` (the console workspace) survives a reboot; `/usr`, `/etc`,
+- **No `/dev/net/tun` / `CAP_NET_ADMIN`**, so a normal WireGuard interface cannot be created.
+- **No init system, no boot hooks**; PID 1 is a node server and does not reap children.
+- Only the **persisted workspace** survives a console replacement. In this console,
+  `ARENA_WORKSPACE` points at that root; `/home/user` may not even exist at boot. `/usr`, `/etc`
   and `/root` are reset.
 
 ## The approach
 
 ```
-Qwen cloud console                                   your machine
-┌────────────────────────────────────────────────┐   ┌──────────────────────┐
-│ Qwen agent                                     │   │ ssh -i arena_rig_key │
-│   └─ supervise.sh                              │   │   root@100.x.y.z     │
-│        ├─ sshd           :22 and :2222         │   └──────────┬───────────┘
-│        ├─ tailscaled (userspace-networking)    │              │
-│        └─ status.txt     (every 15 s)          │              │
-└──────────────────────┬─────────────────────────┘              │
-                       │ outbound TCP/443 → DERP                │
-                       ▼                                        ▼
-                  Tailscale tailnet  ─────────────────────────────
+Qwen cloud console (workspace)                       your machine
+┌───────────────────────────────────────────────┐   ┌──────────────────────┐
+│ $ARENA_WORKSPACE/.sshrig                      │   │ ssh qwen-console     │
+│   ├─ boot.sh   (one recovery entrypoint)      │   │ HostKeyAlias set     │
+│   ├─ supervise.sh                             │   └──────────┬───────────┘
+│   │    ├─ sshd          127.0.0.1:22/:2222    │              │
+│   │    ├─ tailscaled    (userspace)           │              │
+│   │    └─ status.txt / status.json            │              │
+│   └─ hostkeys/, run/tailscale/, vendor/       │              │
+└──────────────────────┬────────────────────────┘              │
+                       │ outbound TCP/443 → DERP               │
+                       ▼                                       ▼
+                  Tailscale tailnet (MagicDNS) ─────────────────
 ```
 
-1. **tailscaled in userspace-networking mode.** Instead of a TUN device, it runs a userspace
-   network stack and dials **out** to Tailscale's DERP relays over TCP/443. The console needs no
-   inbound connection and no network capabilities. Tailscale peers connect to the console's
-   `100.x.y.z` address and the userspace stack forwards traffic to local `sshd`.
+1. **Persisted-root anchoring.** The rig lives at `${ARENA_WORKSPACE:-/home/user}/.sshrig`,
+   resolved with `pwd -P`. A `/home/user/.sshrig` symlink keeps older instructions working. This
+   is the single most important fix: if host keys and node state are not in the persisted root, a
+   console replacement generates a new node key (new tailnet IP) and new host keys
+   (`known_hosts` failure) — the exact symptom this repo exists to prevent.
 
-2. **sshd on two ports.** `sshd` listens on `0.0.0.0:22` and `0.0.0.0:2222`. Port 22 is the
-   conventional default; 2222 is a stable alternative in case the console reserves or proxies
-   port 22. Only public-key authentication is enabled.
+2. **tailscaled in userspace-networking mode.** It runs a userspace stack and dials **out** to
+   DERP over TCP/443, so the console needs no inbound path and no TUN device. Tailscale peers
+   reach the console's `100.x.y.z` address; the userspace stack forwards to localhost sshd.
 
-3. **One supervisor.** `supervise.sh` holds an `flock` so only one copy runs, keeps `sshd` and
-   `tailscaled` alive, drives `tailscale up`, and writes `status.txt`. It is idempotent and safe
-   to start repeatedly.
+3. **Loopback-only, key-only sshd.** `sshd` binds `127.0.0.1` on ports 22 and `SSH_PORT`.
+   Userspace forwarding delivers tailnet traffic to localhost; binding loopback keeps sshd off
+   the console's external interface. Only public-key auth is enabled.
 
-4. **Workspace persistence.** Host keys live in `$RIG/hostkeys` and Tailscale node state in
-   `$RIG/run/tailscale`. Because the console workspace survives reboots, the node keeps the same
-   tailnet identity and SSH fingerprint. Everything else is regenerated as needed.
+4. **One idempotent recovery entrypoint.** `boot.sh` installs if needed, records generation
+   changes, then `exec`s the supervisor. The Qwen agent runs it as the first action in every
+   generation. The `/root/.bashrc` watchdog is only a fallback for interactive human shells —
+   non-interactive agent shells never read it.
+
+5. **Daemon-state-driven login.** The supervisor reads `BackendState` and `AuthURL` from
+   `tailscale status --json`, re-drives `tailscale up` after every daemon restart, and refreshes
+   approval URLs by age (10 minutes, inside the 15-minute expiry). PID files plus `/proc` state
+   replace `pgrep -f`, which matched the agent's own shell.
+
+6. **Identity verification.** The supervisor compares the host key actually served on :22 with
+   `$RIG/hostkeys/ssh_host_ed25519_key.pub` before declaring health, and uses a rig-scoped control
+   socket. Two rigs can no longer silently adopt each other's daemons and `authorized_keys`.
+
+7. **Name-based connection.** `status.txt` publishes `DNS_NAME` (MagicDNS) and `CONNECT_TARGET`.
+   Connecting by `qwen-console.<tailnet>.ts.net` with `HostKeyAlias qwen-console` makes tailnet IP
+   changes invisible to the operator's command and `known_hosts`.
 
 ## Components
 
-| Component | Role | Persists across reboot? |
+| Component | Role | Persists? |
 | --- | --- | --- |
-| `install.sh` | One-shot setup from a fresh console. | Not needed after first run. |
-| `supervise.sh` | Long-running supervisor loop. | No — restarted by the Qwen agent or watchdog. |
-| `agent-bashrc.template` | Console prompt + watchdog that relaunches the supervisor. | Template persists; `/root/.bashrc` must be regenerated. |
-| `etc/sshd_config.template` | Rendered to `etc/sshd_config` with absolute paths. | Template persists; rendered config is regenerated. |
+| `boot.sh` | Single recovery entrypoint for every console generation. | Yes (workspace). |
+| `install.sh` | One-shot setup: keys, vendored Tailscale, sshd, symlink, templates. | Yes (workspace). |
+| `supervise.sh` | Long-running supervisor loop. | No — restarted by boot.sh. |
+| `agent-bashrc.template` | Interactive-shell fallback watchdog. | Template persists; `/root/.bashrc` regenerated. |
+| `etc/sshd_config.template` | Rendered to `etc/sshd_config` with absolute paths and real port. | Template persists. |
 | `hostkeys/ssh_host_*` | SSH host identity. | Yes (workspace). |
-| `hostkeys/operator_ed25519.pub` | Authorized operator key, copied to `/root/.ssh/authorized_keys`. | Yes (workspace). |
-| `run/tailscale/` | Tailscale node state — preserves tailnet identity. | Yes (workspace). |
-| `vendor/tailscale`, `vendor/tailscaled` | Vendored binaries (since `/usr` is wiped). | Yes (workspace). |
-| `logs/`, `status.txt`, lock files | Runtime observability and coordination. | No — recreated. |
-| `config.env` | Local settings (hostname, port, optional auth key). | Yes (workspace), gitignored. |
+| `hostkeys/operator_ed25519.pub` | Authorized operator key. | Yes (workspace). |
+| `run/tailscale/` | Tailscale node state; preserves tailnet identity. | Yes (workspace). |
+| `vendor/tailscale*` | Vendored, checksum-pinned binaries (`/usr` is wiped). | Yes (workspace). |
+| `logs/`, `status.*`, PID/lock files | Runtime state. | No — recreated. |
+| `config.env` | Port, hostname, optional one-off auth key. | Yes (workspace), gitignored. |
 
-## Lifecycle in the Qwen cloud console
+## Lifecycle
 
-1. **Install** — the Qwen agent runs `install.sh`: directories, host keys, vendored Tailscale,
-   sshd, rendered templates, and `/root/.bashrc`.
-2. **Start** — the Qwen agent launches `supervise.sh` via the long-lived process manager.
-3. **Supervise** — every 15 seconds the loop refreshes `status.txt` and restarts dead services;
-   while awaiting auth it re-issues `tailscale up` every 3 minutes for a fresh URL.
-4. **Reboot** — `/usr`, `/etc`, and `/root` are wiped; the workspace is not. The Qwen agent's first
-   action (or the console watchdog) restarts the supervisor. Persisted state lets the node rejoin
-   silently.
+1. **Install** — `install.sh` creates the rig in the persisted workspace, host keys, vendored
+   binaries, renders templates, symlinks `/home/user/.sshrig`, and makes scripts executable.
+2. **Start** — the Qwen agent calls `boot.sh` through the long-lived process manager.
+3. **Supervise** — every 15 seconds: rotate logs, verify sshd and its serving host key, keep
+   tailscaled alive, re-drive login from backend state, and publish `status.txt` / `status.json`.
+4. **Replacement** — processes die and `/usr`/`/etc`/`/root` are wiped; the workspace is not. The
+   agent's first action is `boot.sh`. Persisted state lets the node rejoin silently; only the
+   in-flight session is lost.
 
 ## Why not a quick tunnel?
 
-Earlier versions of this console rig used `bore.pub` and Cloudflare quick tunnels. They were
-retired because some networks block them and Cloudflare trial hostnames change on every restart.
-Tailscale gives the console a stable address and puts authorization in the tailnet owner's hands
-instead of a public URL. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md#retired-approaches).
+Earlier versions used `bore.pub` and Cloudflare quick tunnels. Some networks block them and the
+trial hostnames change on every restart. Tailscale gives a stable name and keeps authorization in
+the tailnet owner's hands. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md#retired-approaches).

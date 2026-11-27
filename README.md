@@ -5,42 +5,43 @@
 `qwen-console-ssh` is a reproducible recipe for one specific job: the Qwen agent, running inside
 the headless Qwen cloud console, opens a private SSH path so you can get a real shell in that same
 console. It uses [Tailscale](https://tailscale.com) in userspace mode, so it needs no inbound
-network, no public IP, no root network capabilities, and no init system. State lives in the
-console workspace, so the address and SSH host identity survive reboots.
+network, no public IP, no root network capabilities, and no init system.
 
-This repo is **specific to the Qwen agent and its cloud console**. It is not a generic SSH
-setup or a universal method for other environments.
+This repo is **specific to the Qwen agent and its cloud console**. It is not a generic SSH setup.
 
 ---
 
 ## Why this exists
 
-When the Qwen agent works in the cloud console, access is one-sided: the agent can run commands,
-but you have no direct shell in that environment. The Qwen cloud console has no inbound
-connectivity, no stable public address, and resets everything outside the workspace on reboot.
-That makes it hard to inspect what the agent is doing, debug it, or take over the console.
+The Qwen agent can act in the console, but you have no direct shell in it. The console has no
+inbound connectivity, no stable public address, and resets everything outside its workspace on
+reboot. That makes it hard to inspect what the agent is doing, debug it, or take over.
 
-`qwen-console-ssh` lets the Qwen agent open a **private, durable SSH path** from the console out
-to a Tailscale tailnet. You then connect with an ordinary SSH client from your own machine, while
-the agent keeps the path alive.
+`qwen-console-ssh` lets the agent open a **private, durable SSH path** from the console out to a
+Tailscale tailnet. You connect with an ordinary SSH client from your own machine; the agent keeps
+the path alive.
 
 ---
 
 ## What it provides
 
-- A stable private tailnet address (`100.x.y.z`) for the console — no exposed ports.
-- Key-only SSH access, with password and keyboard-interactive authentication disabled.
-- Reboot resilience: host keys and Tailscale state persist in the workspace.
-- A `status.txt` file the Qwen agent reads to report the live IP or the device-approval URL.
-- A self-healing supervisor loop that restarts `sshd` and `tailscaled` if they die.
+- A stable private tailnet address and a **MagicDNS name** (`qwen-console.<tailnet>.ts.net`) —
+  no exposed ports.
+- Key-only SSH, bound to loopback, with password and keyboard-interactive auth disabled.
+- A rig stored in the **persisted workspace** (`$ARENA_WORKSPACE/.sshrig`), so host keys and
+  Tailscale node state actually survive a console replacement.
+- One idempotent recovery command, `boot.sh`, for every new console generation.
+- `status.txt` / `status.json` for the agent to report the live address, fingerprint and state.
+- A self-healing supervisor that verifies the serving host key before calling the path healthy.
 
 ```
 Qwen cloud console                      tailnet                     your machine
 ┌──────────────────────────────────┐   ┌──────────────┐   ┌─────────────────────┐
-│ Qwen agent → supervise.sh        │   │  Tailscale   │   │ ssh -i arena_rig_key│
-│   ├─ sshd       :22 and :2222    │──>│  DERP / 443  │──>│ root@100.x.y.z      │
-│   ├─ tailscaled (userspace)      │   │              │   │                     │
-│   └─ status.txt  (every 15 s)    │   └──────────────┘   └─────────────────────┘
+│ Qwen agent → boot.sh             │   │  Tailscale   │   │ ssh -i arena_rig_key│
+│   └─ supervise.sh                │   │  DERP / 443  │   │   qwen-console      │
+│        ├─ sshd      127.0.0.1     │──>│  MagicDNS    │──>│   (HostKeyAlias)    │
+│        ├─ tailscaled (userspace)  │   │              │   │                     │
+│        └─ status.txt / .json      │   └──────────────┘   └─────────────────────┘
 └──────────────────────────────────┘
           only OUTBOUND connections
 ```
@@ -51,47 +52,60 @@ Qwen cloud console                      tailnet                     your machine
 
 ### For you (the operator)
 
-1. On your own machine, create an SSH keypair. Keep the **private** key to yourself:
+1. Create a keypair on your own machine; keep the **private** key to yourself:
    ```bash
    ssh-keygen -t ed25519 -f arena_rig_key -C "operator@qwen-console"
    ```
 2. Give the **public** key (`arena_rig_key.pub`) to the Qwen agent.
-3. The Qwen agent runs the setup below and reports the tailnet IP or an approval URL.
-4. Approve the device in your Tailscale admin console (or use an auth key). The device's
-   internal name is `arena-rig`.
-5. Connect:
+3. The agent runs the setup below and reports the address or an approval URL.
+4. Approve the device `qwen-console` in your Tailscale admin console (or use a one-off tagged
+   auth key).
+5. Add this to your `~/.ssh/config` so an IP change never breaks your command or `known_hosts`:
+   ```
+   Host qwen-console
+     HostName qwen-console.<your-tailnet>.ts.net
+     User root
+     IdentityFile ~/.ssh/arena_rig_key
+     HostKeyAlias qwen-console
+     ServerAliveInterval 15
+     ServerAliveCountMax 4
+   ```
+6. Connect (ideally into tmux so a drop costs nothing):
    ```bash
-   ssh -i arena_rig_key root@<TAILNET_IP>
+   ssh -t qwen-console 'tmux new -A -s main'
    ```
 
 Full walkthrough: [docs/SETUP.md](docs/SETUP.md).
 
 ### For the Qwen agent (first-time setup)
 
-Clone the repo to `/home/user/.sshrig`, place the operator's public key in
+Clone the repo into the persisted workspace, place the operator's public key in
 `hostkeys/operator_ed25519.pub`, then:
 
 ```bash
-cd /home/user/.sshrig
+RIG="${ARENA_WORKSPACE:-/home/user}/.sshrig"
+# clone to "$RIG" if not already there; copy the example key and fill it in
+cd "$RIG"
 bash install.sh
-# start the supervisor with your long-lived process manager, NOT plain bash:
-#   start_process(command="bash /home/user/.sshrig/supervise.sh", name="arena-rig")
-cat /home/user/.sshrig/status.txt
+# start with the console's long-lived process manager, NOT plain bash:
+#   start_process(command="bash $RIG/boot.sh", name="qwen-console")
+cat "$RIG/status.txt"
 ```
 
-Report `status.txt` to the operator: either `SSH_CMD` / `TAILNET_IP`, or `APPROVE_URL`.
+Report `status.txt` to the operator: `CONNECT_TARGET` / `SSH_CMD`, or `APPROVE_URL`.
 **Never hardcode an approval URL** — they expire. Always read `status.txt` fresh.
 
 ### For the Qwen agent (after any console reboot)
 
-Everything outside `/home/user` is wiped. This is the critical runbook — see
-[AGENTS.md](AGENTS.md) for the authoritative version:
+This is the first action in **every** generation — see [AGENTS.md](AGENTS.md):
 
 ```bash
-start_process(command="bash /home/user/.sshrig/supervise.sh", name="arena-rig")
-sed "s|__RIG__|/home/user/.sshrig|g" /home/user/.sshrig/agent-bashrc.template > /root/.bashrc
-cat /home/user/.sshrig/status.txt
+start_process(command="bash ${ARENA_WORKSPACE:-/home/user}/.sshrig/boot.sh", name="qwen-console")
+cat "${ARENA_WORKSPACE:-/home/user}/.sshrig/status.txt"
 ```
+
+`boot.sh` installs anything missing, records the generation change, and becomes the supervisor.
+Persisted state lets the node rejoin silently.
 
 ---
 
@@ -101,41 +115,59 @@ cat /home/user/.sshrig/status.txt
 | --- | --- |
 | `README.md` | This overview: motive, quick start, layout. |
 | `AGENTS.md` | Authoritative runbook for the Qwen agent. |
-| `install.sh` | One-shot installer for the Qwen cloud console: host keys, Tailscale, sshd, console watchdog. |
-| `supervise.sh` | Self-healing supervisor: keeps `sshd` + `tailscaled` up, manages login, writes `status.txt`. |
-| `agent-bashrc.template` | `/root/.bashrc`: console prompt and watchdog that relaunches the supervisor. |
-| `etc/sshd_config.template` | sshd config; `__RIG__` becomes the absolute rig path at install time. |
-| `config.env.example` | Hostname, SSH port, optional Tailscale auth key. Copy to `config.env`. |
-| `hostkeys/operator_ed25519.pub.example` | Template for the operator's public key. Copy and fill in. |
-| `docs/` | Architecture, setup, operations, and troubleshooting for this console. |
+| `boot.sh` | **Single recovery entrypoint**: install-if-needed → generation marker → supervisor. |
+| `install.sh` | One-shot installer: host keys, Tailscale, sshd, templates, symlink, checksum verification. |
+| `supervise.sh` | Self-healing supervisor: daemon-state-driven login, identity check, status publishing. |
+| `agent-bashrc.template` | Fallback watchdog for interactive human shells. |
+| `etc/sshd_config.template` | Loopback-only, key-only sshd config; `__RIG__` / `__SSH_PORT__` are rendered. |
+| `config.env.example` | Port, device name, optional one-off auth key. Copy to `config.env`. |
+| `hostkeys/operator_ed25519.pub.example` | Template for the operator's public key. |
+| `smoke-test.sh` | Offline checks for the regressions found in review. |
+| `.github/workflows/ci.yml` | Runs the smoke test on push/PR. |
+| `docs/` | Architecture, setup, operations, troubleshooting. |
 
-Generated and runtime files (`config.env`, `etc/sshd_config`, real keys, `run/`, `logs/`,
-`vendor/`, `status.txt`, lock files) are intentionally **not** committed — see `.gitignore`.
+Generated/runtime files (`config.env`, `etc/sshd_config`, real keys, `run/`, `logs/`, `vendor/`,
+`status.txt`, lock/PID files) are intentionally **not** committed — see `.gitignore`.
 
-The rig directory (`/home/user/.sshrig`) and the device name `arena-rig` are retained as internal
-identifiers from the original setup; the repository itself is `qwen-console-ssh`.
+---
+
+## When the console reboots or the connection drops
+
+See [docs/OPERATIONS.md](docs/OPERATIONS.md#when-the-connection-drops-reboot--ip-rotation) for the
+full answer. Short version:
+
+- **Public egress IP rotation is not a reboot** and is not a reason for an SSH drop — Tailscale
+  dials out over 443 and re-registers whatever egress it has.
+- If the *workspace* is lost, host keys and node state go with it: new IP, new fingerprint. That is
+  why the rig now lives under `$ARENA_WORKSPACE`, not a path that vanishes.
+- Connect by **MagicDNS name with `HostKeyAlias`**, so tailnet IP changes are invisible.
+- If the session drops, send any message to the agent; its first action is `boot.sh`. For a real
+  host-key change, verify `HOSTKEY_SHA256` from `status.txt` before removing the old `known_hosts`
+  entry.
 
 ---
 
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — Qwen agent runbook and the "never do this" list.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — how the pieces fit in this console and why.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — persistence model and why each choice was made.
 - [docs/SETUP.md](docs/SETUP.md) — prerequisites, installation, authentication, first connection.
-- [docs/OPERATIONS.md](docs/OPERATIONS.md) — reboot recovery, status file, logs, day-to-day use.
+- [docs/OPERATIONS.md](docs/OPERATIONS.md) — reboot recovery, status fields, logs, day-to-day use.
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — console-specific pitfalls and fixes.
 
 ---
 
 ## Security and privacy notes
 
-- Each clone must supply **its own** operator public key. The committed file is only an example;
-  the installer refuses to proceed while the placeholder is present.
-- Only the operator's **public** key is stored in the repo/runtime. Private keys never enter the
-  console or the repository.
-- SSH is key-only: password and keyboard-interactive authentication are disabled.
-- Access is governed by your Tailscale tailnet — no publicly reachable port.
-- Do not commit `config.env` if it contains a Tailscale auth key; it is gitignored for this reason.
+- Each clone supplies **its own** operator public key; the committed file is only an example and
+  the installer rejects the placeholder.
+- Private keys never enter the console or the repository.
+- sshd listens only on `127.0.0.1` and accepts public keys only.
+- Access is governed by the tailnet. **Default Tailscale ACLs allow every device to reach every
+  device — restrict SSH to the operator's identity and use a tagged, pre-approved key** (see
+  [docs/SETUP.md](docs/SETUP.md)). Consider Tailscale SSH instead of running sshd; verify
+  userspace-mode support before switching.
+- Do not commit `config.env` if it contains a Tailscale auth key; it is gitignored.
 
 ---
 

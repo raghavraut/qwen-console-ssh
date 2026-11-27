@@ -1,18 +1,24 @@
 # Operations — Qwen cloud console
 
-How to keep the SSH path into this console running and interpret what it reports.
+Keeping the SSH path alive and interpreting what it reports.
 
-## The status file
+## Status files
 
-`$RIG/status.txt` is the single source of truth for the Qwen agent and the operator. The supervisor
-rewrites it every 15 seconds.
+`$RIG/status.txt` and `$RIG/status.json` are the source of truth for the Qwen agent and the
+operator. They are rewritten every 15 seconds and on state transitions.
 
 **Connected:**
 ```
 STATUS: ON TAILNET
 TAILNET_IP: 100.x.y.z
-SSH_CMD: ssh -i arena_rig_key root@100.x.y.z
+DNS_NAME: qwen-console.<tailnet>.ts.net
+CONNECT_TARGET: qwen-console.<tailnet>.ts.net
+SSH_CMD: ssh -i arena_rig_key root@qwen-console.<tailnet>.ts.net
+HOSTKEY_SHA256: SHA256:...
 PORTS: 22 and 2222
+BACKEND: Running
+GENERATION: 2
+UPTIME_S: 1234
 UPDATED: YYYY-MM-DD HH:MM:SS
 ```
 
@@ -20,108 +26,110 @@ UPDATED: YYYY-MM-DD HH:MM:SS
 ```
 STATUS: AWAITING AUTH
 APPROVE_URL: https://login.tailscale.com/a/...
-NOTE: open URL while logged in as the tailnet owner; expires in 15 min
+URL_ISSUED_AT: YYYY-MM-DD HH:MM:SS
+HOSTKEY_SHA256: SHA256:...
+BACKEND: NeedsLogin
+GENERATION: 2
+UPTIME_S: 1234
+...
 ```
+
+`STATUS: ERROR` means config is invalid — read `ERROR:` and `logs/supervise.log`.
 
 Rules for the Qwen agent:
-- Read it fresh before telling the operator anything. **Never hardcode an approval URL.**
-- `AWAITING AUTH` is normal on first setup or if the node was rejected; `ON TAILNET` is the goal.
-- Persisted state under `run/tailscale` normally re-joins silently after a console reboot.
+- Read fresh before telling the operator anything. **Never hardcode an approval URL.**
+- Approve `qwen-console`; URLs expire in 15 minutes and are reissued when older than 10 minutes.
+- `GENERATION` / `UPTIME_S` distinguish a replaced console from a network problem.
 
-## After a Qwen cloud console reboot
+## First action after any reboot / new generation
 
-Everything outside `/home/user` is wiped. The workspace (keys, Tailscale state, vendored binaries)
-survives. Recovery:
+No init system or boot hook exists. The agent's first tool call must be:
 
-```bash
-RIG=/home/user/.sshrig
-start_process(command="bash /home/user/.sshrig/supervise.sh", name="arena-rig")
-sed "s|__RIG__|$RIG|g" "$RIG/agent-bashrc.template" > /root/.bashrc
-cat "$RIG/status.txt"
+```
+start_process(command="bash ${ARENA_WORKSPACE:-/home/user}/.sshrig/boot.sh", name="qwen-console")
 ```
 
-The first line restarts the supervisor; the second restores the console prompt and its watchdog.
-The Qwen agent's first action after a reboot should perform these steps. If a human opens the
-console, the watchdog in `/root/.bashrc` tries to relaunch the supervisor automatically.
+`boot.sh` installs if needed, records `ARENA_SANDBOX_GENERATION` changes in `logs/boot.log`, then
+`exec`s the supervisor. The `/root/.bashrc` watchdog is a fallback for interactive human shells
+only; non-interactive agent shells never read it.
 
 ## What the supervisor does
 
-`supervise.sh` acquires an `flock` so only one instance runs, then:
+`supervise.sh` holds an `flock` for single-instance execution, then:
 
-1. Ensures `sshd` is installed and `/root/.ssh/authorized_keys` matches the operator public key.
-2. Starts `sshd` if nothing is listening on port 22.
-3. Starts `tailscaled` in userspace-networking mode with its socket at
-   `/tmp/arena-rig/tailscaled.sock`.
-4. Runs `tailscale up` with the configured hostname and optional auth key.
-5. Loops: every 15 seconds it refreshes `status.txt` and restarts dead services; while awaiting
-   auth it re-issues `tailscale up` every 3 minutes for a fresh URL.
+1. Loads `config.env` with defaults; invalid config goes into `status.txt` as `STATUS: ERROR`.
+2. Installs the operator key into `/root/.ssh/authorized_keys`.
+3. Ensures sshd is listening on both ports **and** that the host key actually served on :22
+   matches `$RIG/hostkeys/ssh_host_ed25519_key.pub`; otherwise restarts sshd.
+4. Keeps `tailscaled` alive with a rig-scoped socket and PID file in `run/`.
+5. Reads `BackendState` / `AuthURL` from `tailscale status --json`; re-drives `tailscale up` after
+   every daemon restart and refreshes approval URLs by age.
+6. Publishes `status.txt` / `status.json`, rotates logs over 256 KB, and repeats every 15 seconds.
 
-It is idempotent and safe to start even if already running.
+Liveness uses LISTEN sockets in `/proc/net/tcp` (`:0016` = 22, `:08AE` = 2222, state `0A`) plus
+the served-host-key check — never `pgrep -f`, which matched the agent's own shell in review.
 
-### Liveness checks
+## When the connection drops (reboot / IP rotation)
 
-Because PID 1 does not reap child processes in this console, `pgrep` can report a zombie as
-"alive". The supervisor therefore checks **listening sockets** in `/proc/net/tcp`:
+Three distinct causes; only one is an address problem.
 
-- `:0016` = port 22
-- `:08AE` = port 2222
-- state `0A` = `LISTEN`
+1. **Process death (every console replacement).** All processes die; there is no boot hook. The
+   in-flight TCP session drops. Recovery: any message to the agent → `boot.sh`. Retry after ~20 s.
+2. **Workspace loss (the real "IP rotates").** If `hostkeys/` and `run/tailscale/` are gone, the
+   node gets a new key → new `100.x.y.z` → and new host keys → `REMOTE HOST IDENTIFICATION HAS
+   CHANGED`. Anchoring the rig under `$ARENA_WORKSPACE` is the fix. On a genuine host-key change,
+   compare `HOSTKEY_SHA256` from fresh `status.txt`, then `ssh-keygen -R qwen-console`.
+3. **Public egress IP rotation (not a reboot).** The console's public IP changes without any
+   reboot. You never SSH to it; Tailscale dials out over 443 and re-registers. Do **not** treat
+   this as a reboot signal or touch `known_hosts`.
 
-Use the same method when verifying manually:
+Operator checklist:
 
-```bash
-awk '$2 ~ /:0016$/ && $4 == "0A" { print "sshd listening on :22" }' /proc/net/tcp
-```
+| Symptom | Meaning | Action |
+| --- | --- | --- |
+| timeout / no route | console frozen or replaced | ping the agent; it runs `boot.sh`; retry ~20 s |
+| host-key warning | workspace really lost | verify `HOSTKEY_SHA256`, then `ssh-keygen -R qwen-console` |
+| `Permission denied (publickey)` | sshd up, auth file wiped | supervisor re-copies the operator key; check status |
+| works then drops once | frozen/thawed session | reconnect; use tmux; keepalive budget is 1800 s |
+
+Stay inside tmux: `ssh -t qwen-console 'tmux new -A -s main'`. Client config with `HostKeyAlias`
+and `ServerAliveInterval 15` is in [SETUP.md](SETUP.md#8-connect-your-machine).
 
 ## Logs
 
 | Log | Contents |
 | --- | --- |
-| `$RIG/logs/supervise.log` | Supervisor events: service starts, tailnet state changes, restarts. |
-| `$RIG/logs/sshd.log` | sshd daemon log. |
-| `$RIG/logs/tailscaled.log` | tailscaled output. |
-| `$RIG/logs/tsup.log` | `tailscale up` output, including the login URL. |
-| `$RIG/logs/watchdog.log` | Console watchdog relaunches. |
+| `$RIG/logs/boot.log` | Generation changes / reboot detection. |
+| `$RIG/logs/supervise.log` | Supervisor events, tailnet transitions, restarts. |
+| `$RIG/logs/sshd.log`, `tailscaled.log`, `tsup.log` | Daemon output, including login URL. |
+| `$RIG/logs/watchdog.log` | Interactive-shell watchdog relaunches. |
 
-Useful commands:
+Logs are capped at 256 KB each. Useful commands:
 
 ```bash
-tail -f "$RIG/logs/supervise.log"
-grep -E 'ON TAILNET|AWAITING' "$RIG/logs/supervise.log" | tail -10
-"$RIG/vendor/tailscale" --socket=/tmp/arena-rig/tailscaled.sock status
-"$RIG/vendor/tailscale" --socket=/tmp/arena-rig/tailscaled.sock ip -4
+tail -50 "$RIG/logs/supervise.log"
+grep -E 'ON TAILNET|AWAITING|REBOOT DETECTED' "$RIG/logs/"*.log | tail -20
+"$RIG/vendor/tailscale" --socket="/tmp/tsrig-$(printf '%s' "$RIG" | md5sum | cut -c1-8).sock" status
 ```
 
 ## Common tasks
 
-### See the current tailnet state
+### Change the port or device name
+Edit `config.env`, re-run `bash install.sh` (renders the new port), then restart via `boot.sh`.
+Host keys are left alone, so the operator's `known_hosts` stays valid.
+
+### Use an auth key
+Create a one-off pre-approved tagged key, set `TS_AUTHKEY`, start `boot.sh`, then remove
+`TS_AUTHKEY` from `config.env`. Keep `config.env` out of git.
+
+### Run the regression checks
 ```bash
-cat "$RIG/status.txt"
+bash "$RIG/smoke-test.sh"
 ```
-
-### Confirm SSH is reachable locally in the console
-```bash
-ssh -p 2222 root@127.0.0.1
-# Expected: "Permission denied (publickey)" — proves auth-only sshd is listening.
-```
-
-### Change the device name or port
-Edit `config.env`, then restart the supervisor so `tailscale up` is re-run. Changing the host key
-is not recommended — it changes the fingerprint the operator has already trusted.
-
-### Use a reusable auth key
-Create one at <https://login.tailscale.com/admin/settings/keys>, set `TS_AUTHKEY` in `config.env`,
-and restart the supervisor. The console will rejoin without manual approval. Keep `config.env`
-out of git.
-
-### Stop the supervisor
-Stop it through the same process manager used to start it. The console watchdog may relaunch it on
-the next command; remove the watchdog line from `/root/.bashrc` if you need a true stop (it returns
-on the next reboot).
 
 ## Security reminders
 
-- Only public keys are stored in the console; private keys stay on the operator's machine.
-- Password and keyboard-interactive SSH auth are disabled.
-- There is no publicly reachable port — access is governed by the tailnet.
-- Do not commit `config.env`, generated configs, real keys, or runtime state.
+- sshd binds only `127.0.0.1`; port 22/SSH_PORT are reached through the tailnet.
+- Restrict tailnet ACLs to the operator identity; a default `*:*` tailnet gives every device root.
+- Verify `HOSTKEY_SHA256` out-of-band; never use `StrictHostKeyChecking=no` on faith.
+- Never commit `config.env`, generated configs, real keys, or runtime state.

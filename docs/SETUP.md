@@ -1,122 +1,143 @@
 # Setup — Qwen cloud console
 
-This takes the Qwen cloud console from fresh to a working SSH connection. Run console commands as
-`root`. The rig directory is `/home/user/.sshrig` (called `$RIG` below).
+From a fresh console to a working SSH connection. Run console commands as `root`.
+`RIG = ${ARENA_WORKSPACE:-/home/user}/.sshrig`.
 
 ## Prerequisites
 
-- The Qwen cloud console (Debian/Ubuntu based) with `apt`, `curl`, and `tar` available.
-- Outbound connectivity to `pkgs.tailscale.com` and Tailscale's DERP relays (TCP/443).
-- A Tailscale account (tailnet) that you control.
-- An SSH keypair on the operator's own machine — the private key stays there.
+- Qwen cloud console (Debian/Ubuntu based) with `git`, `python3`, `apt` and `tar`.
+- Outbound connectivity to `pkgs.tailscale.com` and Tailscale DERP relays (TCP/443).
+- A tailnet you control, plus an SSH keypair on the operator's own machine.
+- `curl` is NOT assumed — the installer falls back to `wget`, then `python3`.
 
-## 1. Create the operator keypair (on your machine)
+## 1. Create the operator keypair (your machine)
 
 ```bash
 ssh-keygen -t ed25519 -f arena_rig_key -C "operator@qwen-console"
 ```
 
-This produces `arena_rig_key` (private — keep it safe, never upload it) and
-`arena_rig_key.pub` (public — this is what goes into the console).
+`arena_rig_key` is private and stays with you. `arena_rig_key.pub` goes into the console.
 
-## 2. Clone the repo into the Qwen cloud console and supply the public key
+## 2. Clone into the persisted workspace and add the key
 
 ```bash
-RIG=/home/user/.sshrig
+RIG="${ARENA_WORKSPACE:-/home/user}/.sshrig"
 git clone https://github.com/raghavraut/qwen-console-ssh.git "$RIG"
 cd "$RIG"
 cp hostkeys/operator_ed25519.pub.example hostkeys/operator_ed25519.pub
-# Replace the placeholder line with the contents of arena_rig_key.pub, e.g.:
+# replace the placeholder with the contents of arena_rig_key.pub, e.g.:
 #   printf '%s\n' 'ssh-ed25519 AAAAC3Nza... operator@qwen-console' > hostkeys/operator_ed25519.pub
+
+# optional: tailnet ACL hardening (see step 3)
+cp config.env.example config.env
 ```
 
-The installer refuses to continue while `REPLACE_WITH_YOUR_PUBLIC_KEY` is present, so the example
-key cannot be shipped by accident.
+Why `$ARENA_WORKSPACE`: that is the root actually preserved between console generations.
+`/home/user` may not exist at boot, so anchoring there loses host keys and node state — which
+causes a new tailnet IP and a `known_hosts` mismatch. `install.sh` creates a `/home/user/.sshrig`
+symlink so older commands still work.
 
-## 3. Configure (optional)
+The installer rejects the example placeholder and validates the key with `ssh-keygen -lf`.
+Ed25519, RSA and ECDSA public keys are accepted.
 
-```bash
-cp config.env.example "$RIG/config.env"
-```
+## 3. Tailnet preparation (do this once)
+
+Default Tailscale ACLs allow every device to reach every other device. Since this path gives a
+root shell, restrict it:
+
+- Create a **one-off, pre-approved, tagged** auth key at
+  <https://login.tailscale.com/admin/settings/keys> (tag e.g. `tag:console`, reusable off).
+- Add an ACL granting SSH only to the operator identity, e.g.:
+  ```
+  "ssh": [
+    { "action": "accept", "src": ["autogroup:admin"], "dst": ["tag:console"], "users": ["autogroup:admin"] }
+  ]
+  ```
+- Put the key in `config.env` as `TS_AUTHKEY` for the first boot, then **remove it** — the
+  persisted node key handles rejoins. Never commit `config.env`.
+
+If you prefer not to run `sshd` at all, evaluate Tailscale SSH (`tailscale up --ssh`) with the same
+ACLs. It removes host keys and `authorized_keys` entirely, but userspace-mode support must be
+verified in this console before switching.
+
+## 4. Configure
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `MODE` | Connection mode. Currently `tailscale`. | `tailscale` |
-| `SSH_PORT` | Secondary sshd port alongside 22. | `2222` |
-| `HOSTNAME_LABEL` | Name the console shows in Tailscale. | `arena-rig` |
-| `TS_AUTHKEY` | Optional reusable Tailscale auth key for zero-touch login. | empty |
+| `SSH_PORT` | Secondary sshd port, rendered into `etc/sshd_config`. | `2222` |
+| `HOSTNAME_LABEL` | Device name and MagicDNS label. | `qwen-console` |
+| `TS_AUTHKEY` | Optional one-off pre-approved auth key. | empty |
 | `TS_EXTRA_ARGS` | Extra arguments passed to `tailscale up`. | empty |
 
-For zero-touch approval, create a reusable auth key at
-<https://login.tailscale.com/admin/settings/keys> and set `TS_AUTHKEY=tskey-...` in `config.env`.
-`config.env` is gitignored because it may contain a secret — never commit it.
+Every variable has a default in `supervise.sh`, so a missing or partial `config.env` can no longer
+cause a silent failure. Invalid config is reported in `status.txt` as `STATUS: ERROR`.
 
-## 4. Run the installer (Qwen agent)
+## 5. Run the installer
 
 ```bash
 cd "$RIG"
 bash install.sh
 ```
 
-The installer:
-- creates directories and persistent host keys (ed25519 + RSA);
-- downloads and vendors the Tailscale binaries (version `1.104.7` by default, override with
-  `TS_VERSION`);
-- installs `openssh-server` if needed;
-- renders `etc/sshd_config` and `/root/.bashrc` from templates with absolute paths;
-- prints the command used to start the supervisor.
+It creates directories and host keys, vendors checksum-pinned Tailscale `1.104.7`, installs
+`openssh-server` only if missing, renders templates with the real port, makes scripts executable,
+and validates the sshd config with `sshd -t`. Re-running is safe and does not overwrite keys or
+config.
 
-It is idempotent — re-running will not overwrite existing keys, config, or binaries.
-
-## 5. Start the supervisor (Qwen agent)
-
-Use the console's long-lived process manager. Plain `bash` exits as soon as the tool call ends.
+## 6. Start the supervisor (Qwen agent)
 
 ```
-start_process(command="bash /home/user/.sshrig/supervise.sh", name="arena-rig")
+start_process(command="bash ${ARENA_WORKSPACE:-/home/user}/.sshrig/boot.sh", name="qwen-console")
 ```
 
-The supervisor brings up `sshd` and `tailscaled`, initiates the Tailscale login, and writes
-`$RIG/status.txt`.
+In this session the Qwen agent should run `boot.sh` as its **first action in every generation** —
+it installs if needed, logs generation changes, and becomes the supervisor. Plain `bash` exits
+when the tool call ends.
 
-## 6. Authenticate the console device
+## 7. Authenticate the console device
 
 ```bash
 cat "$RIG/status.txt"
 ```
 
-### `STATUS: AWAITING AUTH`
+- `AWAITING AUTH` → open `APPROVE_URL` while logged in as the tailnet owner, approve device
+  `qwen-console`. URLs expire in 15 minutes; the supervisor reissues them when older than 10
+  minutes. Always re-read `status.txt`; never hardcode a URL.
+- `ON TAILNET` → already logged in. With a one-off auth key this should be automatic.
 
-Open the `APPROVE_URL` in a browser logged in as the tailnet owner and approve the device
-(internal name `arena-rig`). The URL expires after 15 minutes; the supervisor re-issues
-`tailscale up` every 3 minutes while waiting, so re-read `status.txt` if it has expired.
+## 8. Connect (your machine)
 
-### `STATUS: ON TAILNET`
+Add to `~/.ssh/config` so IP changes never affect your command or `known_hosts`:
 
-The console is already logged in — skip to connecting. With `TS_AUTHKEY` set, this should happen
-without manual approval.
-
-## 7. Connect (from your machine)
-
-```bash
-ssh -i arena_rig_key root@<TAILNET_IP>
+```
+Host qwen-console
+  HostName qwen-console.<your-tailnet>.ts.net
+  User root
+  IdentityFile ~/.ssh/arena_rig_key
+  HostKeyAlias qwen-console
+  ServerAliveInterval 15
+  ServerAliveCountMax 4
 ```
 
-The IP is the `TAILNET_IP` line in `status.txt`. Ports 22 and 2222 are both available.
-
-## Verify
+Then:
 
 ```bash
-# in the Qwen cloud console
-/usr/sbin/sshd -t -f "$RIG/etc/sshd_config"             # no output = valid config
-grep -E 'ON TAILNET|AWAITING' "$RIG/logs/supervise.log" | tail -5
-ssh -p 2222 root@127.0.0.1                              # "Permission denied (publickey)" is correct
+ssh -t qwen-console 'tmux new -A -s main'
 ```
 
-A local `Permission denied (publickey)` confirms sshd is running and accepting only key-based
-auth. The real connection comes in over the tailnet IP.
+tmux keeps shell state alive across a dropped session. mosh is not usable here: no inbound UDP and
+userspace mode forwards TCP only.
+
+## Verify in the console
+
+```bash
+/usr/sbin/sshd -t -f "$RIG/etc/sshd_config"              # no output = valid
+grep -E 'ON TAILNET|AWAITING|REBOOT DETECTED' "$RIG/logs/"*.log | tail -10
+ssh -p "${SSH_PORT:-2222}" root@127.0.0.1                # "Permission denied (publickey)" is correct
+bash "$RIG/smoke-test.sh"                                # offline regression checks
+```
 
 ## Next steps
 
-- [OPERATIONS.md](OPERATIONS.md) — reboot recovery and day-to-day operation in this console.
+- [OPERATIONS.md](OPERATIONS.md) — reboot recovery, status fields, logs.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — if something does not work.

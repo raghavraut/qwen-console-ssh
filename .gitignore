@@ -7,9 +7,12 @@ run/
 vendor/
 *.pid
 status.txt
+status.json
 .lock
 .last_up
+.last_gen
 .auth_logged
+*.new
 
 # Local configuration and keys — each operator supplies their own
 config.env

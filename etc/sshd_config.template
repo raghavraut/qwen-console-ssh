@@ -1,7 +1,10 @@
+# Rendered by install.sh. Port 22 is fixed; the secondary port comes from SSH_PORT.
 Port 22
-Port 2222
+Port __SSH_PORT__
 AddressFamily inet
-ListenAddress 0.0.0.0
+# Userspace Tailscale forwards inbound tailnet traffic to localhost. Binding only
+# loopback keeps sshd off the console's external interface (W9).
+ListenAddress 127.0.0.1
 HostKey __RIG__/hostkeys/ssh_host_ed25519_key
 HostKey __RIG__/hostkeys/ssh_host_rsa_key
 PermitRootLogin prohibit-password
@@ -11,10 +14,11 @@ PubkeyAuthentication yes
 AuthorizedKeysFile /root/.ssh/authorized_keys
 UsePAM no
 UseDNS no
-X11Forwarding yes
+X11Forwarding no
 PermitTunnel no
 ClientAliveInterval 30
-ClientAliveCountMax 6
+# Tolerate a frozen/thawed console without dropping a healthy session (W21).
+ClientAliveCountMax 60
 TCPKeepAlive yes
 PidFile __RIG__/sshd.pid
 Subsystem sftp /usr/lib/openssh/sftp-server

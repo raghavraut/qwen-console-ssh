@@ -1,113 +1,136 @@
 # Troubleshooting — Qwen cloud console
 
-Console-specific quirks learned the hard way, with the fixes already applied in the scripts. Read
-this before changing the supervisor or sshd configuration.
+Console-specific quirks, with the fixes already applied in the scripts. Read this before changing
+the supervisor or sshd configuration.
 
-## Qwen cloud console pitfalls (and how this rig handles them)
+## Console pitfalls (and how this rig handles them)
 
-1. **PID 1 does not reap children.** Dead `sshd`/`tailscaled` processes linger as zombies, and
-   `pgrep -x sshd` or `pgrep -f` can match a zombie and report "alive". Liveness must be checked
-   via LISTEN sockets in `/proc/net/tcp` (`:0016` = 22, `:08AE` = 2222, state `0A`). The supervisor
-   uses this method — do not replace it with `pgrep`.
+1. **PID 1 does not reap children.** Dead daemons linger as zombies. Note the precise reason the
+   supervisor uses sockets: a zombie has an **empty `/proc/<pid>/cmdline`**, so `pgrep -f` does
+   *not* match it — but `pgrep -x` *does*. Independently, `sshd` re-execs (its cmdline changes) and
+   `pgrep -f` can match the agent's own diagnostic shell. So liveness is checked via LISTEN sockets
+   in `/proc/net/tcp` (`:0016` = 22, `:08AE` = 2222, state `0A`), PID state in `/proc/<pid>/stat`,
+   and the served host key.
 
-2. **sshd re-execs itself.** After starting, its command line becomes
-   `sshd: /usr/sbin/sshd -D [listener]...`. Any `pkill`/`pgrep` pattern matching `-f config` finds
-   nothing, so old daemons can survive a "cleanup" and keep squatting the port.
+2. **`pkill -f <name>` can kill your own shell** if the command line you are running contains
+   `<name>`. Use `pkill -x <procname>` or tracked PID files.
 
-3. **`pkill -f <name>` can kill your own shell** if the command line you are running contains
-   `<name>`. Use `pkill -x <procname>` instead.
+3. **Reboots wipe `/usr`, `/etc`, `/root`; only the workspace persists.** The rig is therefore
+   under `$ARENA_WORKSPACE/.sshrig` with a `/home/user/.sshrig` symlink. `install.sh` recreates
+   packages and templates; `boot.sh` is the single recovery entrypoint.
 
-4. **File-writing tools may write to a mirror path** such as
-   `/tmp/arena/tenants/<t>/sessions/<s>/workspace/...` that the live shell's `/home/user` cannot
-   see. After writing a file, verify with `ls /home/user/...` in bash; if it is missing, copy it
-   from the mirror. Prefer bash heredocs for critical config.
+4. **No init, systemd or boot hooks.** Nothing starts at boot. The Qwen agent's first action in
+   every generation is `boot.sh`. The `/root/.bashrc` watchdog only helps an interactive human
+   shell — non-interactive agent shells never read `.bashrc`, and scripts must be executable.
 
-5. **Workspace snapshots strip raw private keys** (even base64), and viewers may refuse to present
-   them. This design deliberately needs no key delivery into the console: the operator's keypair
-   already exists on their own machine. Only the public key enters the console.
+5. **File-writing tools may write to a mirror path** such as
+   `/tmp/arena/tenants/<t>/sessions/<s>/workspace/...` that the live shell's `/home/user` does not
+   see. Verify writes with `ls` in bash, or resolve the rig with `pwd -P`.
 
-6. **Tailscale login URLs expire in 15 minutes.** The supervisor re-issues `tailscale up` every
-   3 minutes and refreshes `status.txt`, so never hardcode a URL into instructions — always read
-   `status.txt` fresh.
+6. **Workspace snapshots strip raw private keys** and the platform archives the workspace. Only
+   the operator's **public** key belongs here; keep `TS_AUTHKEY` out of `config.env` after the
+   first boot.
 
-7. **Console reboots wipe `/usr`, `/etc`, and `/root`.** Packages, `/root/.bashrc`, and `/run/sshd`
-   are recreated by `install.sh`, `supervise.sh`, and `agent-bashrc.template`. Only `/home/user`
-   persists (vendored binaries, state, keys).
+7. **Tailscale login URLs expire in 15 minutes.** The supervisor reads `AuthURL` from
+   `tailscale status --json` and reissues `tailscale up` when the URL is older than 10 minutes,
+   regardless of whether an old `up` process is alive. Never hardcode a URL.
 
-8. **No init, systemd, or boot hooks in this console.** Nothing starts automatically at boot.
-   Recovery triggers are the Qwen agent's first action or any console command (via the watchdog in
-   `/root/.bashrc`).
+8. **`ss` may be absent and tool shells may have `HOME=/tmp` and odd `PATH`.** Use absolute paths,
+   `/proc/net/tcp`, and explicit variables.
 
-9. **`ss` may be absent and tool shells may have `HOME=/tmp` and an odd `PATH`.** Use
-   `/proc/net/tcp`, absolute paths, and explicit variables instead of relying on those tools.
+9. **Public egress IP rotation is normal and is not a reboot.** It changed several times during
+   review with continuous uptime. You never SSH to that IP; do not treat it as a failure signal.
 
 ## Diagnostics
 
-Start here:
-
 ```bash
-RIG=/home/user/.sshrig
-cat "$RIG/status.txt"
-tail -50 "$RIG/logs/supervise.log"
-"$RIG/vendor/tailscale" --socket=/tmp/arena-rig/tailscaled.sock status
+RIG="${ARENA_WORKSPACE:-/home/user}/.sshrig"
+cat "$RIG/status.txt"; cat "$RIG/status.json"
+tail -50 "$RIG/logs/supervise.log"; cat "$RIG/logs/boot.log"
+SOCK="/tmp/tsrig-$(printf '%s' "$RIG" | md5sum | cut -c1-8).sock"
+"$RIG/vendor/tailscale" --socket="$SOCK" status --json
 awk '$2 ~ /:0016$/ && $4 == "0A" { print "sshd listening on :22" }' /proc/net/tcp
 ```
 
 ## Symptoms and fixes
 
-### `tailscaled` exits immediately
-The control socket path must be short enough for a Unix socket (`sun_path` is ~108 bytes). The
-supervisor uses `/tmp/arena-rig/tailscaled.sock`. Do not move it deeper into the workspace.
+### SSH session dropped after a console replacement
+Expected: all processes die and there is no boot hook. Send any message to the Qwen agent; its
+first action must be `boot.sh`. Retry after ~20 s. Do not delete `known_hosts` unless the host-key
+warning appears.
+
+### `REMOTE HOST IDENTIFICATION HAS CHANGED`
+The workspace (and therefore `hostkeys/`) was lost — this is the real "IP rotated" case. Get
+`HOSTKEY_SHA256` from freshly-read `status.txt`, compare it with the warning, then:
+```bash
+ssh-keygen -R qwen-console
+```
+Never disable host-key checking. The new rig now lives in the persisted workspace so this should
+only happen if that workspace itself was reset.
+
+### Timeout / no route, but status was ON TAILNET
+Console frozen or replaced. `GENERATION` and `UPTIME_S` in `status.txt` help distinguish. Cold-start
+with `boot.sh`.
+
+### `STATUS: AWAITING AUTH` with an old or empty URL
+The supervisor now tracks URL age from `.last_up` and kills/relaunches the `up` process tracked in
+`run/up.pid`. Wait up to 10 minutes for a refresh, or re-read `status.txt`. Confirm the device is
+not rejected in the Tailscale admin console.
+
+### `STATUS: ERROR`
+`config.env` is invalid (e.g. non-numeric `SSH_PORT` or broken shell syntax). Fix it and restart
+via `boot.sh`. The supervisor no longer spins forever publishing an empty URL.
+
+### Foreign host key on :22 / cross-rig hijack
+The supervisor compares the key served on :22 with `$RIG/hostkeys/ssh_host_ed25519_key.pub` and
+restarts sshd on mismatch. The control socket is rig-scoped (`/tmp/tsrig-<hash>.sock`) so two rigs
+cannot adopt each other's daemons. If you see a mismatch in `supervise.log`, `pkill -x sshd` and
+re-run `boot.sh`.
 
 ### sshd says "no hostkeys available"
-The `HostKey` paths in `etc/sshd_config` must match the absolute rig path (rendered from
-`__RIG__` in the template). Re-run `install.sh` to regenerate the config, then verify:
-
+`HostKey` paths must match the absolute rig path and the rendered port from `install.sh`. Verify:
 ```bash
 /usr/sbin/sshd -t -f "$RIG/etc/sshd_config"
 ```
 
-### Connection fails with "Permission denied" using the operator's key
-Check that `/root/.ssh/authorized_keys` matches `hostkeys/operator_ed25519.pub`:
+### `Permission denied (publickey)` with the operator's key
+Check that `/root/.ssh/authorized_keys` matches `hostkeys/operator_ed25519.pub`. The supervisor
+re-copies it every start; restart via `boot.sh` if you replaced the key.
 
-```bash
-diff "$RIG/hostkeys/operator_ed25519.pub" /root/.ssh/authorized_keys
-```
+### Installer fails with `curl: command not found`
+Fixed: the installer tries `curl`, then `wget`, then `python3`. If none exist, install one
+(`apt-get install -y curl python3`) and retry.
 
-The supervisor copies this file on every start. If the operator key was replaced, restart the
-supervisor.
+### Installer prints a supervisor path that does not exist
+Fixed: if the clone is outside the rig, `install.sh` copies its scripts/templates into `$RIG`
+before rendering. Verify `ls "$RIG/boot.sh" "$RIG/supervise.sh"`.
 
 ### Peer cannot reach the tailnet IP
-In the console:
-
 ```bash
-"$RIG/vendor/tailscale" --socket=/tmp/arena-rig/tailscaled.sock status
+"$RIG/vendor/tailscale" --socket="$SOCK" status
 ```
-
-If the device shows as rejected or removed on the tailnet, re-approve it or switch to
-`TS_AUTHKEY`. To force a fresh identity:
-
+If rejected, re-approve or use a one-off tagged auth key. To force a fresh identity:
 ```bash
 rm -f "$RIG/run/tailscale/"*
-# restart the supervisor, then approve the new device (internal name "arena-rig")
+# restart via boot.sh, then approve the device "qwen-console"
 ```
+This changes the tailnet IP but not the SSH host fingerprint.
 
-Deleting this state yields a new tailnet IP/identity; the SSH host fingerprint is unaffected
-because host keys are stored separately in `hostkeys/`.
-
-### Approval URL has expired
-Wait for the supervisor's next 3-minute re-issue, then read `status.txt` again. Do not reuse an
-old URL.
-
-### Host key warning when connecting
-If the console workspace was ever lost or reset, new host keys were generated and the operator
-must remove the old `known_hosts` entry before connecting. The fingerprint is stable only while
-`hostkeys/ssh_host_*` persists.
+### Downloads or checksum mismatch
+The tarball sha256 is pinned (`TS_SHA256` override required if you change `TS_VERSION`). A mismatch
+aborts the install — do not bypass it; fetch again or update the pin deliberately.
 
 ## Retired approaches
 
-Earlier versions of this console rig used `bore.pub` tunnels and Cloudflare quick tunnels. They
-were retired because some networks block them and Cloudflare trial hostnames churn on every
-restart. Tailscale gives the console a stable address and keeps authorization in the tailnet
-owner's hands. Old files, if present, may be moved aside (for example to `ssh-remote.disabled`)
-and deleted.
+Earlier versions used `bore.pub` and Cloudflare quick tunnels. Some networks block them and the
+trial hostnames churn on every restart. Tailscale gives a stable name and keeps authorization in
+the tailnet owner's hands. Old files, if present, may be moved aside and deleted.
+
+## Still open (from review, not implemented here)
+
+- **Vendor a static dropbear** in the workspace to remove the apt/network dependency for sshd at
+  boot (current supervisor apt-installs `openssh-server` if missing).
+- **Verify Tailscale SSH in userspace mode** end-to-end; if it works, delete sshd, host keys and
+  `authorized_keys` from the design entirely.
+- **Optional outbound heartbeat** (e.g. ntfy with a secret topic) on `ON TAILNET` / `AWAITING AUTH`
+  / `REBOOT DETECTED` so the operator learns about recovery without polling.

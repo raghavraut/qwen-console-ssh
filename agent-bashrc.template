@@ -1,13 +1,19 @@
 # qwen-console-ssh console bootstrap — rendered to /root/.bashrc by install.sh.
-# /root is wiped on reboot, so this file is regenerated after every restart.
-# It sets a recognisable prompt and starts a watchdog: if the supervisor or
-# tailscaled is missing, relaunch supervise.sh in a detached session.
+# /root is wiped on reboot, so this is regenerated every boot.
+# This is only a FALLBACK for a human opening an interactive shell. The
+# authoritative recovery is boot.sh, run by the Qwen agent as its first action.
 # __RIG__ is replaced with the absolute rig path at render time.
 
 case $- in *i*)
   export TERM=${TERM:-xterm-256color}
-  PS1='\[\e[1;32m\]arena-rig\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\# '
+  PS1='\[\e[1;32m\]qwen-console\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\# '
 esac
-if [ -x __RIG__/supervise.sh ] && ! { pgrep -f 'arena-rig.*supervise.sh|sshrig/supervise.sh' >/dev/null 2>&1 && pgrep -x tailscaled >/dev/null 2>&1; }; then
-  (setsid bash __RIG__/supervise.sh >>__RIG__/logs/watchdog.log 2>&1 </dev/null &) >/dev/null 2>&1
+
+pid=$(cat __RIG__/run/supervise.pid 2>/dev/null || true)
+running=0
+if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ]; then
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'supervise.sh' && running=1
+fi
+if [ "$running" -eq 0 ] && [ -x __RIG__/boot.sh ]; then
+  (setsid bash __RIG__/boot.sh >>__RIG__/logs/watchdog.log 2>&1 </dev/null &) >/dev/null 2>&1
 fi

@@ -3,7 +3,9 @@
 # placeholder is present.
 #
 # Generate a keypair on your own machine (the private key never leaves it):
-#   ssh-keygen -t ed25519 -f arena_rig_key -C "operator@arena-rig"
+#   ssh-keygen -t ed25519 -f arena_rig_key -C "operator@qwen-console"
 # Then paste the contents of arena_rig_key.pub here, replacing the line below.
+# Ed25519, RSA and ECDSA public keys are accepted; the file must parse with
+#   ssh-keygen -lf operator_ed25519.pub
 
 ssh-ed25519 REPLACE_WITH_YOUR_PUBLIC_KEY operator@example
