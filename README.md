@@ -168,9 +168,3 @@ full answer. Short version:
   [docs/SETUP.md](docs/SETUP.md)). Consider Tailscale SSH instead of running sshd; verify
   userspace-mode support before switching.
 - Do not commit `config.env` if it contains a Tailscale auth key; it is gitignored.
-
----
-
-## License
-
-No license has been chosen yet. Add one before publishing if you want others to reuse the code.
