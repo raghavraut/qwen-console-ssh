@@ -1,0 +1,21 @@
+# Generated at install time from *.template files
+etc/sshd_config
+
+# Runtime state — recreated on each boot, never committed
+logs/
+run/
+vendor/
+*.pid
+status.txt
+.lock
+.last_up
+.auth_logged
+
+# Local configuration and keys — each operator supplies their own
+config.env
+hostkeys/ssh_host_*
+hostkeys/operator_ed25519.pub
+
+# Fetch/build artifacts
+*.tgz
+*.tar.gz

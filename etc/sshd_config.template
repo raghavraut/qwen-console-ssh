@@ -1,0 +1,21 @@
+Port 22
+Port 2222
+AddressFamily inet
+ListenAddress 0.0.0.0
+HostKey __RIG__/hostkeys/ssh_host_ed25519_key
+HostKey __RIG__/hostkeys/ssh_host_rsa_key
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthorizedKeysFile /root/.ssh/authorized_keys
+UsePAM no
+UseDNS no
+X11Forwarding yes
+PermitTunnel no
+ClientAliveInterval 30
+ClientAliveCountMax 6
+TCPKeepAlive yes
+PidFile __RIG__/sshd.pid
+Subsystem sftp /usr/lib/openssh/sftp-server
+LogLevel INFO
