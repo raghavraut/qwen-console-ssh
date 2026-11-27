@@ -38,8 +38,12 @@ the supervisor or sshd configuration.
 8. **`ss` may be absent and tool shells may have `HOME=/tmp` and odd `PATH`.** Use absolute paths,
    `/proc/net/tcp`, and explicit variables.
 
-9. **Public egress IP rotation is normal and is not a reboot.** It changed several times during
-   review with continuous uptime. You never SSH to that IP; do not treat it as a failure signal.
+9. **The console VM is killed after exactly 2 hours and its IP rotates.** The SSH session drops at
+   that point. This is a real instance replacement, so recovery is `boot.sh` plus a fresh read of
+   `status.txt` — not a `known_hosts` edit.
+
+10. **Ordinary public egress IP rotation is normal and is not a reboot.** It can change mid-session
+    with continuous uptime. You never SSH to that IP; do not treat it as a failure signal.
 
 ## Diagnostics
 
@@ -55,9 +59,17 @@ awk '$2 ~ /:0016$/ && $4 == "0A" { print "sshd listening on :22" }' /proc/net/tc
 ## Symptoms and fixes
 
 ### SSH session dropped after a console replacement
-Expected: all processes die and there is no boot hook. Send any message to the Qwen agent; its
-first action must be `boot.sh`. Retry after ~20 s. Do not delete `known_hosts` unless the host-key
-warning appears.
+Expected: the VM is killed on a 2-hour cycle (and may also be replaced earlier). All processes die
+and there is no boot hook. Send any message to the Qwen agent; its first action must be `boot.sh`.
+Retry after ~20 s and read `status.txt` again — the address may have changed. Do not delete
+`known_hosts` unless the host-key warning appears.
+
+### Connection dies at the 2-hour mark every time
+That is the scheduled VM kill, not a fault in the rig. Expect the IP to rotate. The agent runs
+`boot.sh` in the new generation; with the workspace intact the tailnet identity and host key are
+preserved. If you get a host-key warning instead, the workspace was lost — compare
+`HOSTKEY_SHA256` from fresh `status.txt` before removing the old entry. Work inside tmux so the
+2-hour drop only costs the connection, not your shell state.
 
 ### `REMOTE HOST IDENTIFICATION HAS CHANGED`
 The workspace (and therefore `hostkeys/`) was lost — this is the real "IP rotated" case. Get

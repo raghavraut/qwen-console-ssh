@@ -125,8 +125,10 @@ Then:
 ssh -t qwen-console 'tmux new -A -s main'
 ```
 
-tmux keeps shell state alive across a dropped session. mosh is not usable here: no inbound UDP and
-userspace mode forwards TCP only.
+tmux keeps shell state alive across a dropped session. **The console VM is killed after exactly 2
+hours**, so expect a drop and an IP rotation on that cycle; the agent runs `boot.sh` in the new
+generation and you should re-read `status.txt` before reconnecting. mosh is not usable here: no
+inbound UDP and userspace mode forwards TCP only.
 
 ## Verify in the console
 

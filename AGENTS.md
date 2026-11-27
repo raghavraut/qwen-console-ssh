@@ -88,8 +88,11 @@ names. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 - **Never hardcode an approval URL** — read `status.txt` fresh; URLs expire in 15 minutes.
 - **Never use `pgrep -f` / `pkill -f`** — the pattern matches your own shell and `sshd` re-execs.
   Use PID files, `/proc/<pid>/stat`, `pkill -x`, and socket checks.
-- **Never treat a rotating public egress IP as a reboot.** It changes without a reboot; you never
-  SSH to it.
+- **Expect a full console replacement after exactly 2 hours.** The VM is killed, its IP rotates and
+  the SSH session drops. After every replacement, run `boot.sh` as your first action and re-read
+  `status.txt` — do not reuse a previously cached tailnet IP or approval URL.
+- **Never treat ordinary public egress IP rotation as a reboot.** It changes without a console
+  replacement; you never SSH to that address.
 - **Never write private keys into the console or repo**, and never tell the operator to use
   `StrictHostKeyChecking=no`. Verify `HOSTKEY_SHA256` out-of-band instead.
 - **Never assume `ss`, systemd or boot hooks exist** — use absolute paths and `/proc/net/tcp`.

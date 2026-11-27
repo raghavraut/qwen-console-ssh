@@ -85,9 +85,12 @@ Qwen cloud console (workspace)                       your machine
 2. **Start** — the Qwen agent calls `boot.sh` through the long-lived process manager.
 3. **Supervise** — every 15 seconds: rotate logs, verify sshd and its serving host key, keep
    tailscaled alive, re-drive login from backend state, and publish `status.txt` / `status.json`.
-4. **Replacement** — processes die and `/usr`/`/etc`/`/root` are wiped; the workspace is not. The
-   agent's first action is `boot.sh`. Persisted state lets the node rejoin silently; only the
-   in-flight session is lost.
+4. **Replacement** — **the console VM is killed after exactly 2 hours** and its IP rotates.
+   Processes die and `/usr`/`/etc`/`/root` are wiped; the workspace is not. The agent's first
+   action after every replacement is `boot.sh`, then a fresh read of `status.txt`. With persisted
+   state the node rejoins silently and only the in-flight session is lost; if the workspace itself
+   was reset, expect a new tailnet IP and host key (see
+   [OPERATIONS.md](OPERATIONS.md#when-the-connection-drops-reboot--ip-rotation)).
 
 ## Why not a quick tunnel?
 

@@ -136,8 +136,12 @@ Generated/runtime files (`config.env`, `etc/sshd_config`, real keys, `run/`, `lo
 See [docs/OPERATIONS.md](docs/OPERATIONS.md#when-the-connection-drops-reboot--ip-rotation) for the
 full answer. Short version:
 
-- **Public egress IP rotation is not a reboot** and is not a reason for an SSH drop — Tailscale
-  dials out over 443 and re-registers whatever egress it has.
+- **The console VM is killed after exactly 2 hours.** Expect the SSH session to drop and the
+  instance's IP to rotate at that point. This is a full process death, not a network blip: the
+  Qwen agent's first action after every replacement is `boot.sh`. `GENERATION` and `UPTIME_S` in
+  `status.txt` show which generation you are in and how close the next rotation is.
+- **Ordinary public egress IP rotation is a different thing** and is not a reason for an SSH drop —
+  Tailscale dials out over 443 and re-registers whatever egress it has.
 - If the *workspace* is lost, host keys and node state go with it: new IP, new fingerprint. That is
   why the rig now lives under `$ARENA_WORKSPACE`, not a path that vanishes.
 - Connect by **MagicDNS name with `HostKeyAlias`**, so tailnet IP changes are invisible.

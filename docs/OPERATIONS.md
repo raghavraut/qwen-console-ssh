@@ -71,23 +71,37 @@ the served-host-key check — never `pgrep -f`, which matched the agent's own sh
 
 ## When the connection drops (reboot / IP rotation)
 
-Three distinct causes; only one is an address problem.
+### The 2-hour console lifecycle
 
-1. **Process death (every console replacement).** All processes die; there is no boot hook. The
-   in-flight TCP session drops. Recovery: any message to the agent → `boot.sh`. Retry after ~20 s.
-2. **Workspace loss (the real "IP rotates").** If `hostkeys/` and `run/tailscale/` are gone, the
+**Observed behaviour: the console VM is killed after exactly 2 hours.** Its IP rotates and the SSH
+session drops. This is a full instance replacement, not a network blip: every process dies, there
+is no boot hook, and nothing comes back until the Qwen agent acts. Recovery is always the same —
+send any message to the agent, whose first action must be `boot.sh`; then re-read `status.txt`
+because the address may have changed. Do not reuse a cached `100.x.y.z` or approval URL.
+
+`GENERATION` and `UPTIME_S` in `status.txt` show which generation you are in and how close you are
+to the next rotation (about 7200 s). Because a drop every 2 hours is expected, connect into tmux so
+shell state survives it: `ssh -t qwen-console 'tmux new -A -s main'`.
+
+Three distinct causes; only one is an address problem:
+
+1. **Process death (every console replacement, including the 2-hour cycle).** All processes die;
+   there is no boot hook. The in-flight TCP session drops. Recovery: any message to the agent →
+   `boot.sh`. Retry after ~20 s.
+2. **Workspace loss (the "IP rotates" case).** If `hostkeys/` and `run/tailscale/` are gone, the
    node gets a new key → new `100.x.y.z` → and new host keys → `REMOTE HOST IDENTIFICATION HAS
    CHANGED`. Anchoring the rig under `$ARENA_WORKSPACE` is the fix. On a genuine host-key change,
    compare `HOSTKEY_SHA256` from fresh `status.txt`, then `ssh-keygen -R qwen-console`.
-3. **Public egress IP rotation (not a reboot).** The console's public IP changes without any
-   reboot. You never SSH to it; Tailscale dials out over 443 and re-registers. Do **not** treat
-   this as a reboot signal or touch `known_hosts`.
+3. **Ordinary public egress IP rotation (not a console replacement).** The public IP can also
+   change mid-session without a reboot. You never SSH to it; Tailscale dials out over 443 and
+   re-registers. Do **not** treat this alone as a reboot signal or touch `known_hosts`.
 
 Operator checklist:
 
 | Symptom | Meaning | Action |
 | --- | --- | --- |
 | timeout / no route | console frozen or replaced | ping the agent; it runs `boot.sh`; retry ~20 s |
+| drops at ~2-hour mark | scheduled VM kill / IP rotation | expected; ping the agent, it runs `boot.sh`; re-read `status.txt` for the new address |
 | host-key warning | workspace really lost | verify `HOSTKEY_SHA256`, then `ssh-keygen -R qwen-console` |
 | `Permission denied (publickey)` | sshd up, auth file wiped | supervisor re-copies the operator key; check status |
 | works then drops once | frozen/thawed session | reconnect; use tmux; keepalive budget is 1800 s |
