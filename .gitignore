@@ -1,0 +1,18 @@
+# Files created by up.sh when it runs, and things downloaded while it runs.
+# Never commit these.
+logs/
+run/
+vendor/
+tsstate/
+url.txt
+.url_age
+etc_sshd_config
+etc/sshd_config
+*.pid
+*.tgz
+*.tar.gz
+
+# Yours alone — supplied by you on your own machine, never committed.
+config.env
+hostkeys/ssh_host_*
+hostkeys/operator_ed25519.pub
