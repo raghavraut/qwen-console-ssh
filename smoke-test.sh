@@ -57,4 +57,10 @@ if grep -qE '\.start\.lock|flock' up.sh; then ok "startup is serialised (no doub
 # `tailscale up` prints the sign-in link; discarding it loses the only fallback
 if grep -qE 'ts up [^&]*/dev/null' up.sh; then bad "tailscale up output discarded - printed URL lost"; else ok "tailscale up output kept for URL fallback"; fi
 
+# `tailscale` has no --timeout flag; passing it makes every liveness probe fail
+if grep -qE 'tailscale" --socket="\$1" --timeout' up.sh; then bad "alive() passes an unsupported --timeout flag"; else ok "alive() uses a supported probe"; fi
+
+# /proc cmdline is NUL-delimited: head -1 returns the whole line, not argv0
+if grep -qE 'head -1 "\$d/cmdline"' up.sh; then bad "argv0 read with head -1 on a NUL-delimited file"; else ok "argv0 read from the first NUL field"; fi
+
 [ "$FAIL" -eq 0 ] && { echo "ALL CHECKS PASSED"; exit 0; } || { echo "SMOKE TEST FAILED"; exit 1; }

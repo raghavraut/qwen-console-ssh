@@ -125,11 +125,35 @@ fi
 # uses the daemon already behind it, instead of starting a second one.
 SOCK="/tmp/ts-$(printf '%s' "$RIG" | md5sum | cut -c1-8).sock"
 TS="$RIG/vendor/tailscaled"
-alive() { "$RIG/vendor/tailscale" --socket="$1" --timeout=3s status >/dev/null 2>&1; }
+# NOTE: `tailscale` has no --timeout flag (rc=2 "flag provided but not defined"),
+# so passing it made every probe report a healthy daemon as dead.
+alive() { timeout 5 "$RIG/vendor/tailscale" --socket="$1" status >/dev/null 2>&1; }
 # Start one for OUR saved folder only. Scanning every /tmp/ts-*.sock would let a
 # second setup drive a different daemon and re-point that device at this one -
-# two devices, two names, churn. Reaching here means we hold the startup lock,
-# so unlinking a leftover file cannot cut across a daemon another run just made.
+# two devices, two names, churn.
+#
+# A shared socket is NOT proof of a single daemon: two tailscaled writing one
+# saved folder both answer through the same path, so alive() looks perfectly
+# healthy while that state is being corrupted. Count by process, not by file.
+daemons() {   # live (non-zombie) tailscaled pids using this saved folder
+  for d in /proc/[0-9]*; do
+    [ -r "$d/cmdline" ] || continue
+    a0=$(tr '\0' '\n' < "$d/cmdline" 2>/dev/null | sed -n 1p)
+    case "$a0" in */tailscaled) ;; *) continue ;; esac
+    grep -q -- "--statedir=$RIG/tsstate" "$d/cmdline" 2>/dev/null || continue
+    [ "$(awk '{print $3}' "$d/stat" 2>/dev/null)" = Z ] || printf '%s\n' "${d#/proc/}"
+  done
+}
+if [ "$(daemons | wc -l)" -gt 1 ]; then
+  echo "warn  $(daemons | wc -l) tailscaled share $RIG/tsstate, collapsing to the oldest"
+  for dup in $(daemons | tail -n +2); do kill -9 "$dup" 2>/dev/null; done
+  sleep 2
+fi
+if [ "$(daemons | wc -l)" -gt 0 ] && ! alive "$SOCK"; then
+  echo "warn  a daemon exists but none answers our socket; replacing it"
+  for dup in $(daemons); do kill -9 "$dup" 2>/dev/null; done
+  sleep 2
+fi
 if [ ! -S "$SOCK" ] || ! alive "$SOCK"; then
   rm -f "$SOCK"          # a leftover file with nothing behind it proves nothing
   "$TS" --tun=userspace-networking \
@@ -195,7 +219,8 @@ if [ "${1:-}" = "--loop" ]; then
     # sshd: only act if the listener stopped serving our key
     [ "$(ssh-keyscan -T 3 -t ed25519 -p 22 127.0.0.1 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')" = "$FP" ] \
       || { pkill -x sshd 2>/dev/null; sleep 1; /usr/sbin/sshd -f "$RIG/etc_sshd_config" -E "$RIG/vendor/sshd.log"; }
-    alive "$SOCK" || { rm -f "$SOCK"; "$TS" --tun=userspace-networking --statedir="$RIG/tsstate" --socket="$SOCK" >>"$RIG/vendor/tailscaled.log" 2>&1 & }
+    [ "$(daemons | wc -l)" -gt 1 ] && { for dup in $(daemons | tail -n +2); do kill -9 "$dup" 2>/dev/null; done; sleep 2; }
+    alive "$SOCK" || { for dup in $(daemons); do kill -9 "$dup" 2>/dev/null; done; rm -f "$SOCK"; "$TS" --tun=userspace-networking --statedir="$RIG/tsstate" --socket="$SOCK" >>"$RIG/vendor/tailscaled.log" 2>&1 & }
     # Ask for a new sign-in link only when the current one is close to
     # expiring, not every minute.
     if [ -n "$(ts ip -4 2>/dev/null | head -1)" ]; then
