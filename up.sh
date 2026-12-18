@@ -127,7 +127,7 @@ SOCK="/tmp/ts-$(printf '%s' "$RIG" | md5sum | cut -c1-8).sock"
 TS="$RIG/vendor/tailscaled"
 # NOTE: `tailscale` has no --timeout flag (rc=2 "flag provided but not defined"),
 # so passing it made every probe report a healthy daemon as dead.
-alive() { timeout 5 "$RIG/vendor/tailscale" --socket="$1" status >/dev/null 2>&1; }
+alive() { timeout 5 "$RIG/vendor/tailscale" --socket="$1" status --json >/dev/null 2>&1; }
 # Start one for OUR saved folder only. Scanning every /tmp/ts-*.sock would let a
 # second setup drive a different daemon and re-point that device at this one -
 # two devices, two names, churn.
